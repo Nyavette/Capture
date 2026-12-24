@@ -1,72 +1,83 @@
-//! 剪貼簿的圖片由 Windows 管理，只將完整讀回的副本交給背景解碼。
-use std::ffi::c_void;
-use windows_sys::Win32::System::{
-    DataExchange::{GetClipboardData, GetClipboardSequenceNumber},
-    Diagnostics::Debug::ReadProcessMemory,
-    Memory::{GlobalLock, GlobalSize, GlobalUnlock},
-    Ole::CF_DIB,
-    Threading::GetCurrentProcess,
+//! 由 GDI 把剪貼簿點陣圖轉到自有緩衝區，避免對外部 DIB 呼叫 GlobalSize。
+use crate::platform::windows::bitmapinfo_header;
+use std::mem::size_of;
+use windows_sys::Win32::{
+    Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW, BITMAP, BITMAPINFOHEADER,
+        DIB_RGB_COLORS, HBITMAP,
+    },
+    System::{
+        DataExchange::{GetClipboardData, GetClipboardSequenceNumber},
+        Ole::CF_BITMAP,
+    },
 };
 
 const MAX_DIB_BYTES: usize = 256 * 1024 * 1024;
+const HEADER: usize = size_of::<BITMAPINFOHEADER>();
 
 pub(super) fn read_dib(_clipboard: &clipboard_win::Clipboard) -> Option<Vec<u8>> {
-    if !clipboard_win::raw::is_format_avail(CF_DIB as u32) {
+    // Windows 也能從 CF_DIB 和 CF_DIBV5 合成 CF_BITMAP。
+    if !clipboard_win::raw::is_format_avail(CF_BITMAP as u32) {
         return None;
     }
     unsafe {
-        // 僅要求一次資料，避免延遲提供圖片的程式在查大小及讀取時回傳不同資料。
-        let handle = GetClipboardData(CF_DIB as u32);
-        if handle.is_null() {
-            return None;
-        }
+        let bitmap = GetClipboardData(CF_BITMAP as u32);
         let seq = GetClipboardSequenceNumber();
-        let src = GlobalLock(handle);
-        if src.is_null() {
-            return None;
-        }
-        let bytes = copy_snapshot(src, GlobalSize(handle));
-        GlobalUnlock(handle);
-        if seq != GetClipboardSequenceNumber() {
-            return None;
-        }
-        bytes
+        let bytes = copy_bitmap(bitmap)?;
+        (seq == GetClipboardSequenceNumber()).then_some(bytes)
     }
 }
 
-fn copy_snapshot(src: *const c_void, size: usize) -> Option<Vec<u8>> {
-    if src.is_null() || !(40..=MAX_DIB_BYTES).contains(&size) {
+fn snapshot_size(width: i32, height: i32) -> Option<usize> {
+    if width <= 0 || height <= 0 {
         return None;
     }
-    let mut bytes = Vec::<u8>::new();
-    bytes.try_reserve_exact(size).ok()?;
-    let mut copied = 0;
-    // GlobalLock 不能保證整段來源一直可讀。讓系統檢查並複製，失效或只讀到一部分
-    // 時丟棄副本，絕不直接解參考外部資料，也不讓解碼器看到未初始化的內容。
-    unsafe {
-        if ReadProcessMemory(
-            GetCurrentProcess(),
-            src,
-            bytes.as_mut_ptr().cast(),
-            size,
-            &mut copied,
-        ) == 0
-            || copied != size
-        {
-            return None;
-        }
-        bytes.set_len(copied);
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    let size = pixels.checked_mul(4)?.checked_add(HEADER)?;
+    (size <= MAX_DIB_BYTES).then_some(size)
+}
+
+// 呼叫端保留點陣圖的所有權，讀取期間不可將它選入 DC。
+unsafe fn copy_bitmap(bitmap: HBITMAP) -> Option<Vec<u8>> {
+    let mut desc = BITMAP::default();
+    let len = size_of::<BITMAP>() as i32;
+    if bitmap.is_null() || GetObjectW(bitmap, len, (&mut desc as *mut BITMAP).cast()) != len {
+        return None;
     }
+    let (w, h) = (desc.bmWidth, desc.bmHeight);
+    let size = snapshot_size(w, h)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).ok()?;
+    bytes.resize(size, 0u8);
+    let mut info = bitmapinfo_header(w, h);
+    let dc = CreateCompatibleDC(std::ptr::null_mut());
+    if dc.is_null() {
+        return None;
+    }
+    let rows = GetDIBits(
+        dc,
+        bitmap,
+        0,
+        h as u32,
+        bytes[HEADER..].as_mut_ptr().cast(),
+        &mut info,
+        DIB_RGB_COLORS,
+    );
+    DeleteDC(dc);
+    if rows != h {
+        return None;
+    }
+    bytes
+        .as_mut_ptr()
+        .cast::<BITMAPINFOHEADER>()
+        .write_unaligned(bitmapinfo_header(w, h).bmiHeader);
     Some(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Memory::{
-        VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
-        PAGE_NOACCESS, PAGE_READWRITE,
-    };
+    use windows_sys::Win32::Graphics::Gdi::{CreateDIBSection, DeleteObject};
 
     include!("../../tests/0_tests/clip_history.snapshot.tests.rs");
 }
