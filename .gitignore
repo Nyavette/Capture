@@ -1,0 +1,10 @@
+/target/
+/app/target/
+/build-cache/
+/Capture.exe
+*.pdb
+desktop.ini
+__pycache__/
+*.pyc
+
+ocr-v1-release/

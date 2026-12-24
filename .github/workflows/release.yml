@@ -1,0 +1,122 @@
+name: Release Capture
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: capture-release
+  queue: max
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare version for this push
+        shell: python
+        run: |
+          import os, re, subprocess, tomllib
+          from pathlib import Path
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          def version(value):
+              return tuple(map(int, value.split(".")))
+
+          source = os.environ["GITHUB_SHA"]
+          tags = git("tag", "--list", "v*").splitlines()
+          releases = {version(t[1:]): t for t in tags if re.fullmatch(r"v\d+\.\d+\.\d+", t)}
+          # A retry after pushing the tag must rebuild the same version.
+          for tag in releases.values():
+              if git("log", "-1", "--format=%P", tag) == source:
+                  git("checkout", "--detach", tag)
+                  break
+          else:
+              manifest = Path("app/Cargo.toml")
+              old = tomllib.loads(manifest.read_text("utf-8"))["package"]["version"]
+              major, minor, patch = max(version(old), *releases) if releases else version(old)
+              new = f"{major}.{minor}.{patch + 1}"
+              tag = "v" + new
+              before = f'name = "capture"\nversion = "{old}"'
+              for path in [manifest, Path("app/Cargo.lock")]:
+                  data = path.read_text("utf-8")
+                  if data.count(before) != 1:
+                      raise ValueError(f"Unexpected package version in {path}")
+                  path.write_text(data.replace(before, before.replace(old, new)), encoding="utf-8", newline="\n")
+              git("config", "user.name", "github-actions[bot]")
+              git("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
+              git("commit", "-m", f"Release Capture {tag}", "--", "app/Cargo.toml", "app/Cargo.lock")
+              git("tag", tag)
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"TAG={tag}", file=env)
+
+      - name: Write short Chinese release notes
+        shell: python
+        run: |
+          import os, re, subprocess
+          from pathlib import Path
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], encoding="utf-8")
+
+          source = os.environ["GITHUB_SHA"]
+          base = os.environ["BEFORE"]
+          notes = []
+          for sha in git("rev-list", "--first-parent", "--reverse", f"{base}..{source}").splitlines():
+              message = git("show", "-s", "--format=%B", sha).strip()
+              if message.startswith("Merge pull request #"):
+                  message = message.partition("\n")[2].strip()
+              title = message.partition("\n")[0]
+              title = re.sub(r"^[a-z]+(?:\([^)]*\))?!?:\s*", "", title)
+              title = re.sub(r"https?://\S+|@[\w-]+|\(?#\d+\)?", "", title).strip(" -，。")
+              title = re.split(r"[。！？]", title)[0].strip()
+              if re.search(r"[\u4e00-\u9fff]", title):
+                  note = title + "。" if len(title) <= 60 else title[:59] + "…"
+                  if note not in notes:
+                      notes.append(note)
+              if len(notes) == 3:
+                  break
+          if not notes:
+              files = git("diff", "--name-only", base, source)
+              areas = {"app/src/ocr": "文字辨識", "app/src/capture": "截圖", "app/src/clip": "剪貼簿",
+                       "app/src/settings": "設定", "app/src/pin_window": "釘選視窗", "app/src/image_edit": "圖片編輯"}
+              changed = [label for path, label in areas.items() if path in files]
+              notes.append("更新" + "、".join(changed[:3]) + "功能。" if changed else "更新 Capture。")
+          body = notes[0] if len(notes) == 1 else "\n".join("- " + note for note in notes)
+          (Path(os.environ["RUNNER_TEMP"]) / "notes.md").write_text(body, encoding="utf-8")
+        env:
+          BEFORE: ${{ github.event.before }}
+
+      - run: cargo check --locked --manifest-path app/Cargo.toml
+      - name: Build Capture.exe
+        shell: cmd
+        run: |
+          call app\build\build.bat --stage <nul
+          if errorlevel 1 exit /b 1
+          copy /Y build-cache\release\capture.exe Capture.exe
+
+      - name: Publish Capture
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git fetch origin main
+          # If another push arrived during compilation, its queued run updates main.
+          if ((git rev-parse FETCH_HEAD) -eq $env:GITHUB_SHA) {
+            git push --atomic origin HEAD:refs/heads/main "refs/tags/$env:TAG"
+          } else {
+            git push origin "refs/tags/$env:TAG"
+          }
+          $release = gh release list --exclude-drafts --json tagName | ConvertFrom-Json
+          if ($env:TAG -notin $release.tagName) {
+            gh release create $env:TAG Capture.exe --verify-tag --title "Capture $env:TAG" --notes-file "$env:RUNNER_TEMP\notes.md"
+          }

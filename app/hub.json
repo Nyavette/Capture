@@ -1,0 +1,12 @@
+{
+  "channel": "Stable",
+  "name": {
+    "zh-TW": "截圖",
+    "en-US": "Capture"
+  },
+  "description": {
+    "zh-TW": "截圖、標註與剪貼簿歷史記錄。",
+    "en-US": "Screen capture, annotation and clipboard history."
+  },
+  "icon": "assets/capture.ico"
+}
