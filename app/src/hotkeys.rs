@@ -205,6 +205,11 @@ unsafe extern "system" fn hotkey_wndproc(
     lparam: isize,
 ) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, EndMenu, WM_HOTKEY};
+    if msg == crate::instance::TAKE_OVER {
+        crate::instance::request_exit(wparam as u32);
+        EndMenu();
+        return 0;
+    }
     if msg == WM_HOTKEY {
         signal_hotkey();
         // 托盤右鍵選單開著時先把它關掉，主迴圈才能立刻進入截圖。
@@ -227,7 +232,8 @@ fn hotkey_hwnd() -> windows_sys::Win32::Foundation::HWND {
     }
     unsafe {
         let hinstance = GetModuleHandleW(std::ptr::null());
-        let class: Vec<u16> = crate::platform::windows::wide("CaptureHotkeyWnd");
+        let class = crate::platform::windows::wide(crate::instance::CLASS);
+        let title = crate::platform::windows::wide(crate::instance::TITLE);
         let mut wc: WNDCLASSW = std::mem::zeroed();
         wc.lpfnWndProc = Some(hotkey_wndproc);
         wc.hInstance = hinstance;
@@ -236,7 +242,7 @@ fn hotkey_hwnd() -> windows_sys::Win32::Foundation::HWND {
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
-            class.as_ptr(),
+            title.as_ptr(),
             0,
             0,
             0,

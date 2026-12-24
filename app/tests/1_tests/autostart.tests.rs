@@ -19,5 +19,6 @@ fn task_preserves_unlimited_elevated_logon_and_unicode_path() {
     assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
     assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
     assert!(xml.contains("<LogonTrigger>"));
+    assert!(xml.contains("<Arguments>--autostart</Arguments>"));
     assert!(xml.contains(r"<Command>C:\截圖 &amp; tools\Capture.exe</Command>"));
 }

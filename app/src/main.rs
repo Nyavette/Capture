@@ -12,6 +12,8 @@ mod diagnostics;
 mod edit;
 mod hotkeys;
 mod image_edit;
+#[cfg(windows)]
+mod instance;
 mod language;
 use language::localized_format;
 #[cfg(windows)]
@@ -83,6 +85,20 @@ fn main() {
         return ref_board::open_files(std::env::args_os().skip(2));
     }
     #[cfg(windows)]
+    let startup = match instance::begin(
+        std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--autostart")),
+    ) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return,
+        Err(error) => {
+            show_error(&crate::localized_format!(
+                "無法接管 Capture，請先從系統匣結束原本的程式。\n\n{error}",
+                "Could not take over Capture. Quit the previous copy from the tray first.\n\n{error}"
+            ));
+            return;
+        }
+    };
+    #[cfg(windows)]
     ocr::model_files::purge_if_marked();
     if let Err(error) = diagnostics::init() {
         #[cfg(windows)]
@@ -122,6 +138,9 @@ fn main() {
             return;
         }
     };
+
+    #[cfg(windows)]
+    drop(startup);
 
     // 截圖元件在背景建立（約 0.2–0.3 秒），托盤圖示與設定視窗不必等它。
     #[cfg(windows)]

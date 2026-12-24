@@ -144,7 +144,7 @@ fn task_xml(exe: &str) -> String {
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
   </Settings>
-  <Actions Context="Author"><Exec><Command>{exe}</Command></Exec></Actions>
+  <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>--autostart</Arguments></Exec></Actions>
 </Task>"#
     )
 }
