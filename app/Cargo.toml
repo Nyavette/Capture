@@ -1,7 +1,7 @@
 [package]
 build = "build/build.rs"
 name = "capture"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 license = "MIT"
 description = "Screenshot and clipboard manager for Windows"
