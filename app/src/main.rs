@@ -157,7 +157,7 @@ fn main() {
     } else {
         settings::show_settings(
             &mut hotkey_manager,
-            &mut |req| run_capture_request(dxgi.get(), req),
+            &mut |req| run_capture_request(&mut dxgi, req),
             &_tray,
         );
     }
@@ -173,7 +173,7 @@ fn main() {
                     #[cfg(windows)]
                     settings::show_settings(
                         &mut hotkey_manager,
-                        &mut |req| run_capture_request(dxgi.get(), req),
+                        &mut |req| run_capture_request(&mut dxgi, req),
                         &_tray,
                     );
                 }
@@ -183,17 +183,18 @@ fn main() {
 
         if let HotkeyEvent::Capture = hotkey_manager.poll_event() {
             log::info!("Hotkey capture!");
-            do_capture(dxgi.get());
+            do_capture(&mut dxgi);
         }
 
         #[cfg(windows)]
         if let Some(req) = pending_capture_request() {
-            run_capture_request(dxgi.get(), req);
+            run_capture_request(&mut dxgi, req);
         }
     }
 }
 
-/// 在背景執行緒建立的截圖元件；第一次使用時若尚未完成就等它完成。
+/// 在背景執行緒建立的截圖元件。建立偶爾要花好幾秒，主執行緒從不等它；
+/// 尚未完成時由呼叫端改用備用方式截圖。
 #[cfg(windows)]
 struct LazyCapture {
     pending: Option<std::sync::mpsc::Receiver<Option<SendCapture>>>,
@@ -212,39 +213,63 @@ unsafe impl Send for SendCapture {}
 #[cfg(windows)]
 impl LazyCapture {
     fn start() -> Self {
+        let mut lazy = Self {
+            pending: None,
+            capture: None,
+        };
+        lazy.rebuild();
+        lazy
+    }
+
+    /// 在背景釋放舊元件並重新建立；已在建立中則不重複啟動。
+    fn rebuild(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        let old = self.capture.take().map(SendCapture);
         let (sender, receiver) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("capture-capture-init".into())
             .spawn(move || {
+                // 同一程式能同時持有的桌面複製數量有限，先釋放舊的。
+                drop(old);
                 let capture = capture::DxgiCapture::new()
                     .map_err(|e| log::error!("DXGI init: {e}"))
                     .ok();
                 if let Some(capture) = &capture {
                     // 剛建立時系統給的第一張畫面是全黑的，要等下一次畫面更新才有內容；
-                    // 先在背景取好一張，第一次按快捷鍵就和之後一樣快。
+                    // 先在背景取好一張，下一次按快捷鍵就能直接使用。
                     drop(capture.acquire_frame());
                 }
                 let _ = sender.send(capture.map(SendCapture));
             });
-        if let Err(e) = &spawned {
-            log::warn!("DXGI background init: {e}");
-        }
-        Self {
-            // 執行緒開不起來時改為第一次截圖當下建立。
-            pending: spawned.is_ok().then_some(receiver),
-            capture: None,
+        match spawned {
+            Ok(_) => self.pending = Some(receiver),
+            Err(e) => log::warn!("DXGI background init: {e}"),
         }
     }
 
-    fn get(&mut self) -> &mut Option<capture::DxgiCapture> {
-        if let Some(receiver) = self.pending.take() {
-            self.capture = receiver.recv().ok().flatten().map(|capture| capture.0);
+    /// 取得已備妥的元件，不等待；沒有元件也沒在建立時，順便在背景重試。
+    fn ready(&mut self) -> Option<&capture::DxgiCapture> {
+        use std::sync::mpsc::TryRecvError;
+        if let Some(receiver) = &self.pending {
+            match receiver.try_recv() {
+                Ok(capture) => {
+                    self.capture = capture.map(|capture| capture.0);
+                    self.pending = None;
+                }
+                Err(TryRecvError::Disconnected) => self.pending = None,
+                Err(TryRecvError::Empty) => {}
+            }
         }
-        &mut self.capture
+        if self.capture.is_none() {
+            self.rebuild();
+        }
+        self.capture.as_ref()
     }
 }
 
-fn do_capture(dxgi: &mut Option<capture::DxgiCapture>) {
+fn do_capture(dxgi: &mut LazyCapture) {
     capture_with(dxgi, None);
 }
 
@@ -261,7 +286,7 @@ pub(crate) fn pending_capture_request() -> Option<CaptureRequest> {
     pin_window::take_edit_request().map(CaptureRequest::EditPin)
 }
 
-fn run_capture_request(dxgi: &mut Option<capture::DxgiCapture>, req: CaptureRequest) {
+fn run_capture_request(dxgi: &mut LazyCapture, req: CaptureRequest) {
     match req {
         CaptureRequest::Screen => do_capture(dxgi),
         CaptureRequest::EditPin(pin) => edit_pin(dxgi, pin),
@@ -276,7 +301,7 @@ struct PinEdit {
 }
 
 #[cfg(windows)]
-fn edit_pin(dxgi: &mut Option<capture::DxgiCapture>, pin: pin_window::PinHandle) {
+fn edit_pin(dxgi: &mut LazyCapture, pin: pin_window::PinHandle) {
     let Some(rect) = pin_window::prepare_edit(pin) else {
         return;
     };
@@ -291,42 +316,28 @@ fn edit_pin(dxgi: &mut Option<capture::DxgiCapture>, pin: pin_window::PinHandle)
 }
 
 /// 截圖並開啟 overlay；`edit` 有值時為編輯該釘選圖。
-fn capture_with(dxgi: &mut Option<capture::DxgiCapture>, edit: Option<PinEdit>) {
+fn capture_with(dxgi: &mut LazyCapture, edit: Option<PinEdit>) {
     let start = Instant::now();
 
-    // DXGI fast path：失敗時重建一次（解析度變更、UAC 安全桌面或啟動時尚未就緒）。
+    // DXGI fast path：失效時（解析度變更、全螢幕切換、UAC 安全桌面）在背景重建，
+    // 這一次直接改用下方的備用方式，不讓使用者等重建。
     #[cfg(windows)]
-    {
-        let mut rebuilt = false;
-        loop {
-            if dxgi.is_none() {
-                rebuilt = true;
-                *dxgi = capture::DxgiCapture::new()
-                    .map_err(|e| log::error!("DXGI init: {e}"))
-                    .ok();
+    if let Some(capture) = dxgi.ready() {
+        let error = match capture.acquire_ready_frame() {
+            Ok(frame) => {
+                let (w, h) = capture.screen_size();
+                log::info!(
+                    "DXGI acquired {}x{} {:.1}ms",
+                    w,
+                    h,
+                    start.elapsed().as_secs_f64() * 1000.0
+                );
+                return run_overlay_dxgi(capture, frame, edit);
             }
-            let Some(capture) = dxgi.as_ref() else {
-                break;
-            };
-            let error = match capture.acquire_frame() {
-                Ok(frame) => {
-                    let (w, h) = capture.screen_size();
-                    log::info!(
-                        "DXGI acquired {}x{} {:.1}ms",
-                        w,
-                        h,
-                        start.elapsed().as_secs_f64() * 1000.0
-                    );
-                    return run_overlay_dxgi(capture, frame, edit);
-                }
-                Err(e) => e,
-            };
-            log::error!("DXGI acquire: {error}");
-            if rebuilt {
-                break;
-            }
-            *dxgi = None;
-        }
+            Err(error) => error,
+        };
+        log::error!("DXGI acquire: {error}");
+        dxgi.rebuild();
     }
 
     // xcap fallback
@@ -524,4 +535,11 @@ fn show_error(error: &str) {
             MB_ICONERROR,
         );
     }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    include!("../tests/0_tests/tests.rs");
 }

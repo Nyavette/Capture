@@ -120,11 +120,21 @@ impl DxgiCapture {
         })
     }
 
-    /// 取得畫面並排入 GPU 複製；回傳值負責釋放 DXGI 畫面。
+    /// 取得畫面，尚無任何畫面時最多等 1 秒；供背景準備使用。
     pub fn acquire_frame(&self) -> Result<DxgiFrame<'_>, String> {
+        self.acquire_within(std::time::Duration::from_millis(1000))
+    }
+
+    /// 按下快捷鍵時使用：尚無任何畫面時也只等一個畫面更新週期。
+    pub fn acquire_ready_frame(&self) -> Result<DxgiFrame<'_>, String> {
+        self.acquire_within(std::time::Duration::from_millis(16))
+    }
+
+    /// 取得畫面並排入 GPU 複製；回傳值負責釋放 DXGI 畫面。
+    fn acquire_within(&self, first_wait: std::time::Duration) -> Result<DxgiFrame<'_>, String> {
         // DXGI 只在畫面有變化時才交出新畫面；畫面靜止時原本會卡滿 1 秒再重建。
         // 已有上一張畫面時只等一個畫面更新週期，逾時代表畫面沒變，直接沿用 staging。
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+        let deadline = std::time::Instant::now() + first_wait;
         loop {
             let has_frame = self.has_frame.get();
             let timeout = if has_frame {
